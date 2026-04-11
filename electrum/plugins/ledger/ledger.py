@@ -24,7 +24,7 @@ from electrum.bitcoin import (
 )
 from electrum.crypto import hash_160
 from electrum.i18n import _
-from electrum.keystore import Hardware_KeyStore
+from electrum.keystore import Hardware_KeyStore, Xpub
 from electrum.logging import get_logger
 from electrum.plugin import Device, runs_in_hwd_thread
 from electrum.transaction import PartialTransaction, Transaction, PartialTxInput
@@ -349,6 +349,7 @@ class Ledger_Client(HardwareClientBase, ABC):
         except (
             ledger_bitcoin.exception.errors.InsNotSupportedError,
             ledger_bitcoin.exception.errors.ClaNotSupportedError,
+            ledger_bitcoin.exception.errors.NotSupportedError,
         ) as e:
             # This can happen on very old versions.
             # E.g. with a "nano s", with bitcoin app 1.1.10, SE 1.3.1, MCU 1.0,
@@ -413,6 +414,7 @@ class Ledger_Client_Legacy(Ledger_Client):
 
         self._product_key = product_key
         self._soft_device_id = None
+        self._soft_device_id_unavailable = False
 
     def is_pairable(self):
         return True
@@ -446,12 +448,31 @@ class Ledger_Client_Legacy(Ledger_Client):
 
     @runs_in_hwd_thread
     def get_soft_device_id(self):
-        if self._soft_device_id is None:
+        if self._soft_device_id is None and not self._soft_device_id_unavailable:
             # modern ledger can provide xpub without user interaction
             # (hw1 would prompt for PIN)
             if not self.is_hw1():
                 self._soft_device_id = self.request_root_fingerprint_from_device()
+                self._soft_device_id_unavailable = self._soft_device_id is None
         return self._soft_device_id
+
+    @runs_in_hwd_thread
+    def request_root_fingerprint_from_device(self) -> Optional[str]:
+        for path in ("", "0'"):
+            try:
+                nodeData = self.dongleObject.getWalletPublicKey(path)
+            except BTChipException as e:
+                if getattr(e, "sw", None) != 0x6F00:
+                    raise
+                continue
+            publicKey = compress_public_key(nodeData["publicKey"])
+            return hash_160(publicKey)[0:4].hex()
+        return None
+
+    @runs_in_hwd_thread
+    def get_master_fingerprint(self) -> bytes:
+        fingerprint = self.request_root_fingerprint_from_device()
+        return bytes.fromhex(fingerprint) if fingerprint is not None else bytes(4)
 
     def is_hw1(self) -> bool:
         return LedgerPlugin.is_hw1(self._product_key)
@@ -504,6 +525,17 @@ class Ledger_Client_Legacy(Ledger_Client):
             fingerprint=fingerprint_bytes,
             child_number=childnum_bytes,
         ).to_xpub()
+
+    @runs_in_hwd_thread
+    def get_password_for_storage_encryption(self) -> str:
+        try:
+            return super().get_password_for_storage_encryption()
+        except BTChipException as e:
+            if getattr(e, "sw", None) != 0x6F00:
+                raise
+            fallback_derivation = f"m/44'/{constants.net.BIP44_COIN_TYPE}'/0'"
+            xpub = self.get_xpub(fallback_derivation, "standard")
+            return Xpub.get_pubkey_from_xpub(xpub, ()).hex()
 
     def has_detached_pin_support(self, client: "btchip"):
         try:
